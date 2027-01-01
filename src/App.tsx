@@ -33,6 +33,14 @@ import {
   TranscriptEntry,
 } from "@/services/voiceClient";
 
+const VOICE_LANGUAGES = [
+  { code: "en", label: "English" },
+  { code: "ta", label: "Tamil" },
+  { code: "kn", label: "Kannada" },
+  { code: "ml", label: "Malayalam" },
+  { code: "hi", label: "Hindi" },
+];
+
 type ConnectionState = "disconnected" | "connecting" | "connected" | "error";
 
 export function App() {
@@ -75,16 +83,15 @@ export function App() {
           fetchCapabilities(keyToUse.trim()).catch(() => null),
         ]);
         setAgents(agentList);
-        if (agentList.length > 0 && !selectedAgentId) {
+        if (agentList.length > 0 && !agentList.some((a) => a.id === selectedAgentId)) {
           setSelectedAgentId(agentList[0].id);
-          setLanguage(agentList[0].language || "en");
+          setLanguage(agentList[0].language?.split("-")[0] || "en");
           setVoiceModel(agentList[0].voice_id || "default");
+        } else if (agentList.length === 0) {
+          setSelectedAgentId("");
         }
         if (caps) {
           setCapabilities(caps);
-          if (caps.supported_languages.length > 0) {
-            setLanguage(caps.supported_languages[0]);
-          }
         }
       } catch (err) {
         setErrorMsg(err instanceof Error ? err.message : "Failed to load workspace with API key.");
@@ -454,23 +461,9 @@ export function App() {
                   onChange={(e) => setLanguage(e.target.value)}
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-sm text-white"
                 >
-                  {(
-                  capabilities?.supported_languages ?? [
-                    "en",
-                    "hi",
-                    "ta",
-                    "te",
-                    "kn",
-                    "ml",
-                    "es",
-                    "fr",
-                    "de",
-                    "ja",
-                    "ar",
-                  ]
-                ).map((lang) => (
-                    <option key={lang} value={lang}>
-                      {lang.toUpperCase()}
+                  {VOICE_LANGUAGES.map((lang) => (
+                    <option key={lang.code} value={lang.code}>
+                      {lang.label}
                     </option>
                   ))}
                 </select>
