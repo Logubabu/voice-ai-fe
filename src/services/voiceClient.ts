@@ -128,11 +128,15 @@ export function fetchCapabilities(apiKey: string): Promise<CapabilitiesResponse>
 export async function startVoiceSession(
   apiKey: string,
   agentId: string
-): Promise<{ conversation_id: string }> {
-  return apiFetch<{ conversation_id: string }>("/voice/sessions", apiKey, {
+): Promise<{ id: string }> {
+  return apiFetch<{ id: string }>("/voice/sessions", apiKey, {
     method: "POST",
     body: JSON.stringify({ agent_id: agentId, channel: "voice_fe", recording_consent: false }),
   });
+}
+
+export async function endVoiceSession(apiKey: string, sessionId: string): Promise<void> {
+  await apiFetch(`/voice/sessions/${sessionId}/end`, apiKey, { method: "POST" });
 }
 
 export function buildVoiceWebSocketUrl(conversationId: string): string {

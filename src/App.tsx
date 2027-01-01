@@ -23,6 +23,7 @@ import {
   CapabilitiesResponse,
   clearStoredApiKey,
   decodeApiKeyDetails,
+  endVoiceSession,
   fetchAgents,
   fetchCapabilities,
   getStoredApiKey,
@@ -126,8 +127,11 @@ export function App() {
       mediaStreamRef.current.getTracks().forEach((t) => t.stop());
       mediaStreamRef.current = null;
     }
+    if (conversationId && apiKey) {
+      void endVoiceSession(apiKey, conversationId).catch(() => undefined);
+    }
     setConnState("disconnected");
-  }, []);
+  }, [apiKey, conversationId]);
 
   const handleLogout = () => {
     stopCall();
@@ -156,9 +160,9 @@ export function App() {
         mediaStreamRef.current = stream;
       }
       const session = await startVoiceSession(apiKey.trim(), selectedAgentId);
-      setConversationId(session.conversation_id);
+      setConversationId(session.id);
 
-      const ws = new WebSocket(buildVoiceWebSocketUrl(session.conversation_id));
+      const ws = new WebSocket(buildVoiceWebSocketUrl(session.id));
       wsRef.current = ws;
 
       ws.onopen = () => {
@@ -166,10 +170,10 @@ export function App() {
         ws.send(
           JSON.stringify({
             type: "session.config",
+            api_key: apiKey.trim(),
             language,
             voice_id: voiceModel,
             transport,
-            api_key_present: true,
           })
         );
       };
@@ -179,11 +183,33 @@ export function App() {
           const msg = JSON.parse(String(event.data)) as {
             type?: string;
             text?: string;
+            message?: string;
+            welcome_message?: string;
             role?: "user" | "assistant" | "system";
             metrics?: LatencyMetrics;
             reason?: string;
           };
-          if (msg.type === "transcript" || msg.type === "response") {
+          if (msg.type === "connected" && msg.welcome_message) {
+            setTranscript((prev) => [
+              ...prev,
+              {
+                id: `${Date.now()}-welcome`,
+                role: "assistant",
+                text: msg.welcome_message || "",
+                timestamp: new Date().toLocaleTimeString(),
+              },
+            ]);
+          } else if (msg.type === "assistant_done" && msg.text) {
+            setTranscript((prev) => [
+              ...prev,
+              {
+                id: `${Date.now()}-${Math.random()}`,
+                role: "assistant",
+                text: msg.text || "",
+                timestamp: new Date().toLocaleTimeString(),
+              },
+            ]);
+          } else if (msg.type === "transcript" || msg.type === "response") {
             setTranscript((prev) => [
               ...prev,
               {
@@ -193,6 +219,8 @@ export function App() {
                 timestamp: new Date().toLocaleTimeString(),
               },
             ]);
+          } else if (msg.type === "error" && msg.message) {
+            setErrorMsg(msg.message);
           }
           if (msg.metrics) {
             setLatency(msg.metrics);
