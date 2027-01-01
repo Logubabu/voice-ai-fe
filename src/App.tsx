@@ -426,7 +426,21 @@ export function App() {
                   onChange={(e) => setLanguage(e.target.value)}
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-sm text-white"
                 >
-                  {(capabilities?.supported_languages ?? ["en"]).map((lang) => (
+                  {(
+                  capabilities?.supported_languages ?? [
+                    "en",
+                    "hi",
+                    "ta",
+                    "te",
+                    "kn",
+                    "ml",
+                    "es",
+                    "fr",
+                    "de",
+                    "ja",
+                    "ar",
+                  ]
+                ).map((lang) => (
                     <option key={lang} value={lang}>
                       {lang.toUpperCase()}
                     </option>
