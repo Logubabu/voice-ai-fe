@@ -143,3 +143,50 @@ export async function endVoiceSession(apiKey: string, sessionId: string): Promis
 export function buildVoiceWebSocketUrl(conversationId: string): string {
   return `${apiConfig.wsBaseUrl}/voice/ws/${conversationId}`;
 }
+
+export async function fetchIceServers(apiKey: string): Promise<RTCIceServer[]> {
+  try {
+    const res = await apiFetch<{ ice_servers?: RTCIceServer[] }>(
+      "/voice/webrtc/ice-servers",
+      apiKey
+    );
+    if (Array.isArray(res.ice_servers) && res.ice_servers.length > 0) {
+      return res.ice_servers;
+    }
+  } catch {
+    // fallback to Google STUN
+  }
+  return [{ urls: "stun:stun.l.google.com:19302" }];
+}
+
+export function sendWebRTCOffer(
+  apiKey: string,
+  payload: {
+    sdp: string;
+    type: string;
+    session_id: string;
+    pc_id?: string | null;
+    language?: string;
+    voice_id?: string;
+  }
+): Promise<{ sdp: string; type: RTCSdpType; pc_id?: string }> {
+  return apiFetch("/voice/webrtc/offer", apiKey, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function sendWebRTCPatch(
+  apiKey: string,
+  pcId: string,
+  candidates: Array<{
+    candidate: string;
+    sdp_mid?: string | null;
+    sdp_mline_index?: number | null;
+  }>
+): Promise<void> {
+  await apiFetch("/voice/webrtc/patch", apiKey, {
+    method: "PATCH",
+    body: JSON.stringify({ pc_id: pcId, candidates }),
+  });
+}

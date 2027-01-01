@@ -31,9 +31,12 @@ import {
   endVoiceSession,
   fetchAgents,
   fetchCapabilities,
+  fetchIceServers,
   getStoredApiKey,
   LatencyMetrics,
   loginWithCredentials,
+  sendWebRTCOffer,
+  sendWebRTCPatch,
   startVoiceSession,
   TranscriptEntry,
 } from "@/services/voiceClient";
@@ -59,8 +62,9 @@ export function App() {
   const [capabilities, setCapabilities] = useState<CapabilitiesResponse | null>(null);
   const [language, setLanguage] = useState<string>("en");
   const [voiceModel, setVoiceModel] = useState<string>("default");
-  const [transport, setTransport] = useState<"websocket" | "webrtc">("websocket");
+  const [transport, setTransport] = useState<"websocket" | "webrtc">("webrtc");
   const [connState, setConnState] = useState<ConnectionState>("disconnected");
+  const [aiState, setAiState] = useState<string>("idle");
   const [muted, setMuted] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [conversationId, setConversationId] = useState<string | null>(null);
@@ -74,6 +78,9 @@ export function App() {
   });
 
   const wsRef = useRef<WebSocket | null>(null);
+  const pcRef = useRef<RTCPeerConnection | null>(null);
+  const dcRef = useRef<RTCDataChannel | null>(null);
+  const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const activeSourceRef = useRef<AudioBufferSourceNode | null>(null);
@@ -181,11 +188,24 @@ export function App() {
 
   const stopCall = useCallback(() => {
     setSpeakingNow(false);
+    setAiState("idle");
     if (vadRef.current) {
       vadRef.current.stop();
       vadRef.current = null;
     }
     stopPlayback();
+    if (remoteAudioRef.current) {
+      remoteAudioRef.current.pause();
+      remoteAudioRef.current.srcObject = null;
+    }
+    if (dcRef.current) {
+      dcRef.current.close();
+      dcRef.current = null;
+    }
+    if (pcRef.current) {
+      pcRef.current.close();
+      pcRef.current = null;
+    }
     if (wsRef.current) {
       wsRef.current.close();
       wsRef.current = null;
@@ -243,6 +263,157 @@ export function App() {
       }
       const session = await startVoiceSession(apiKey.trim(), selectedAgentId);
       setConversationId(session.id);
+
+      if (transport === "webrtc" && typeof RTCPeerConnection !== "undefined") {
+        // Pre-unlock remote HTMLAudioElement inside user click gesture
+        const remoteAudio = remoteAudioRef.current ?? new Audio();
+        remoteAudio.autoplay = true;
+        remoteAudio.muted = false;
+        remoteAudio.volume = 1.0;
+        remoteAudioRef.current = remoteAudio;
+        void remoteAudio.play().catch(() => undefined);
+
+        const iceServers = await fetchIceServers(apiKey.trim());
+        const pc = new RTCPeerConnection({ iceServers, iceTransportPolicy: "all" });
+        pcRef.current = pc;
+
+        let resolvedPcId: string | null = null;
+        const pendingCandidates: Array<{
+          candidate: string;
+          sdp_mid?: string | null;
+          sdp_mline_index?: number | null;
+        }> = [];
+
+        pc.onconnectionstatechange = () => {
+          if (pc.connectionState === "connected") {
+            setConnState("connected");
+            setAiState("listening");
+          } else if (pc.connectionState === "failed" || pc.connectionState === "disconnected") {
+            setConnState("disconnected");
+            setAiState("idle");
+          }
+        };
+
+        pc.onicecandidate = (ev) => {
+          if (!ev.candidate) return;
+          const item = {
+            candidate: ev.candidate.candidate,
+            sdp_mid: ev.candidate.sdpMid,
+            sdp_mline_index: ev.candidate.sdpMLineIndex,
+          };
+          if (resolvedPcId && pc.connectionState !== "connected") {
+            void sendWebRTCPatch(apiKey.trim(), resolvedPcId, [item]).catch(() => undefined);
+          } else {
+            pendingCandidates.push(item);
+          }
+        };
+
+        if (mediaStreamRef.current) {
+          mediaStreamRef.current.getAudioTracks().forEach((track) => {
+            pc.addTrack(track, mediaStreamRef.current!);
+          });
+        }
+
+        pc.ontrack = (ev) => {
+          const stream = ev.streams[0] || new MediaStream([ev.track]);
+          remoteAudio.srcObject = stream;
+          void remoteAudio.play().catch(() => {
+            setErrorMsg("Browser blocked autoplay. Click anywhere to hear audio.");
+          });
+        };
+
+        const bindDataChannel = (channel: RTCDataChannel) => {
+          dcRef.current = channel;
+          channel.onmessage = (ev) => {
+            try {
+              const msg = JSON.parse(String(ev.data)) as {
+                type?: string;
+                state?: string;
+                sender?: string;
+                text?: string;
+                message?: string;
+                timestamp?: string;
+                latency?: LatencyMetrics;
+              };
+              if (msg.type === "interruption") {
+                setSpeakingNow(true);
+                setAiState("listening");
+              } else if (msg.type === "state" && msg.state) {
+                setAiState(msg.state);
+                setSpeakingNow(msg.state === "listening");
+                if (msg.state === "speaking" && remoteAudio.paused) {
+                  void remoteAudio.play().catch(() => undefined);
+                }
+              } else if (msg.type === "transcript" && msg.text) {
+                const role = msg.sender === "user" ? "user" : "assistant";
+                setTranscript((prev) => {
+                  const last = prev[prev.length - 1];
+                  if (last && last.role === "assistant" && role === "assistant" && last.text === msg.text) {
+                    return prev;
+                  }
+                  return [
+                    ...prev,
+                    {
+                      id: `${Date.now()}-${Math.random()}`,
+                      role,
+                      text: msg.text || "",
+                      timestamp: msg.timestamp || new Date().toLocaleTimeString(),
+                    },
+                  ];
+                });
+              } else if (msg.type === "latency" && msg.latency) {
+                setLatency(msg.latency);
+              } else if ((msg.type === "error" || msg.type === "warning") && msg.message) {
+                setErrorMsg(msg.message);
+              }
+            } catch {
+              // ignore non-json datachannel frame
+            }
+          };
+        };
+
+        bindDataChannel(pc.createDataChannel("pipecat"));
+        pc.ondatachannel = (ev) => bindDataChannel(ev.channel);
+
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        if (pc.iceGatheringState !== "complete") {
+          await new Promise<void>((resolve) => {
+            const onGather = () => {
+              if (pc.iceGatheringState === "complete") {
+                pc.removeEventListener("icegatheringstatechange", onGather);
+                resolve();
+              }
+            };
+            pc.addEventListener("icegatheringstatechange", onGather);
+            setTimeout(() => {
+              pc.removeEventListener("icegatheringstatechange", onGather);
+              resolve();
+            }, 1200);
+          });
+        }
+
+        const answer = await sendWebRTCOffer(apiKey.trim(), {
+          sdp: pc.localDescription?.sdp || offer.sdp || "",
+          type: pc.localDescription?.type || offer.type,
+          session_id: session.id,
+          language,
+          voice_id: voiceModel,
+        });
+        if (answer.pc_id) {
+          resolvedPcId = answer.pc_id;
+          if (pendingCandidates.length > 0) {
+            const toFlush = [...pendingCandidates];
+            pendingCandidates.length = 0;
+            void sendWebRTCPatch(apiKey.trim(), resolvedPcId, toFlush).catch(() => undefined);
+          }
+        }
+        await pc.setRemoteDescription(
+          new RTCSessionDescription({ type: answer.type, sdp: answer.sdp })
+        );
+        setConnState("connected");
+        return;
+      }
 
       const ws = new WebSocket(buildVoiceWebSocketUrl(session.id));
       wsRef.current = ws;
@@ -366,6 +537,9 @@ export function App() {
 
   const sendInterrupt = () => {
     stopPlayback();
+    if (dcRef.current?.readyState === "open") {
+      dcRef.current.send(JSON.stringify({ type: "barge_in" }));
+    }
     wsRef.current?.send(JSON.stringify({ type: "barge_in" }));
   };
 
@@ -718,9 +892,13 @@ export function App() {
                       <Radio className="h-3.5 w-3.5" />
                       {muted
                         ? "Microphone Muted"
-                        : speakingNow
-                          ? "Listening to you..."
-                          : "Hands-free Mic Active"}
+                        : aiState === "speaking"
+                          ? "AI Speaking..."
+                          : aiState === "processing"
+                            ? "Thinking..."
+                            : speakingNow
+                              ? "Listening to you..."
+                              : "Hands-free Mic Active"}
                     </span>
                     <button
                       type="button"
