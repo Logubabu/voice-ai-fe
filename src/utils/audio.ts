@@ -89,7 +89,7 @@ export function startRealtimeVad(
   let silenceFrames = 0;
   let buffers: Float32Array[] = [];
 
-  const RMS_THRESHOLD = 0.015;
+  const RMS_THRESHOLD = 0.008;
   const SILENCE_LIMIT_MS = 900;
   const MIN_SPEECH_SAMPLES = Math.floor(audioCtx.sampleRate * 0.25);
   const msPerBuffer = (4096 / audioCtx.sampleRate) * 1000;
