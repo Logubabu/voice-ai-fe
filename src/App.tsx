@@ -1,8 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
+  Building2,
   KeyRound,
   Languages,
+  LogIn,
+  LogOut,
   Mic,
   MicOff,
   Phone,
@@ -10,6 +13,7 @@ import {
   Radio,
   ShieldAlert,
   Sparkles,
+  UserCheck,
   Volume2,
 } from "lucide-react";
 import { brandConfig } from "@/config/brand.config";
@@ -17,9 +21,13 @@ import {
   AgentSummary,
   buildVoiceWebSocketUrl,
   CapabilitiesResponse,
+  clearStoredApiKey,
+  decodeApiKeyDetails,
   fetchAgents,
   fetchCapabilities,
+  getStoredApiKey,
   LatencyMetrics,
+  loginWithCredentials,
   startVoiceSession,
   TranscriptEntry,
 } from "@/services/voiceClient";
@@ -27,9 +35,11 @@ import {
 type ConnectionState = "disconnected" | "connecting" | "connected" | "error";
 
 export function App() {
-  const [apiKey, setApiKey] = useState<string>(
-    () => sessionStorage.getItem("mithra_voice_api_key") || ""
-  );
+  const [apiKey, setApiKey] = useState<string>(() => getStoredApiKey());
+  const [email, setEmail] = useState<string>("");
+  const [password, setPassword] = useState<string>("");
+  const [loggingIn, setLoggingIn] = useState<boolean>(false);
+
   const [agents, setAgents] = useState<AgentSummary[]>([]);
   const [selectedAgentId, setSelectedAgentId] = useState<string>("");
   const [capabilities, setCapabilities] = useState<CapabilitiesResponse | null>(null);
@@ -52,40 +62,60 @@ export function App() {
   const wsRef = useRef<WebSocket | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
 
-  const loadWorkspace = useCallback(async (keyToUse: string) => {
-    if (!keyToUse.trim()) {
-      setErrorMsg("Enter a valid Mithra AI API key to unlock voice capabilities.");
-      return;
-    }
-    setErrorMsg(null);
-    sessionStorage.setItem("mithra_voice_api_key", keyToUse.trim());
-    try {
-      const [agentList, caps] = await Promise.all([
-        fetchAgents(keyToUse.trim()),
-        fetchCapabilities(keyToUse.trim()).catch(() => null),
-      ]);
-      setAgents(agentList);
-      if (agentList.length > 0 && !selectedAgentId) {
-        setSelectedAgentId(agentList[0].id);
-        setLanguage(agentList[0].language || "en");
-        setVoiceModel(agentList[0].voice_id || "default");
-      }
-      if (caps) {
-        setCapabilities(caps);
-        if (caps.supported_languages.length > 0) {
-          setLanguage(caps.supported_languages[0]);
+  const decodedKey = useMemo(() => (apiKey ? decodeApiKeyDetails(apiKey) : null), [apiKey]);
+
+  const loadWorkspace = useCallback(
+    async (keyToUse: string) => {
+      if (!keyToUse.trim()) return;
+      setErrorMsg(null);
+      try {
+        const [agentList, caps] = await Promise.all([
+          fetchAgents(keyToUse.trim()),
+          fetchCapabilities(keyToUse.trim()).catch(() => null),
+        ]);
+        setAgents(agentList);
+        if (agentList.length > 0 && !selectedAgentId) {
+          setSelectedAgentId(agentList[0].id);
+          setLanguage(agentList[0].language || "en");
+          setVoiceModel(agentList[0].voice_id || "default");
         }
+        if (caps) {
+          setCapabilities(caps);
+          if (caps.supported_languages.length > 0) {
+            setLanguage(caps.supported_languages[0]);
+          }
+        }
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : "Failed to load workspace with API key.");
       }
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Failed to validate API key.");
-    }
-  }, [selectedAgentId]);
+    },
+    [selectedAgentId]
+  );
 
   useEffect(() => {
     if (apiKey) {
       void loadWorkspace(apiKey);
     }
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [apiKey, loadWorkspace]);
+
+  const handleLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!email.trim() || !password) {
+      setErrorMsg("Email and password are required.");
+      return;
+    }
+    setErrorMsg(null);
+    setLoggingIn(true);
+    try {
+      const res = await loginWithCredentials(email.trim(), password);
+      setApiKey(res.api_key);
+      setPassword("");
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Authentication failed.");
+    } finally {
+      setLoggingIn(false);
+    }
+  };
 
   const stopCall = useCallback(() => {
     if (wsRef.current) {
@@ -99,9 +129,19 @@ export function App() {
     setConnState("disconnected");
   }, []);
 
+  const handleLogout = () => {
+    stopCall();
+    clearStoredApiKey();
+    setApiKey("");
+    setAgents([]);
+    setCapabilities(null);
+    setTranscript([]);
+    setErrorMsg(null);
+  };
+
   const startCall = async () => {
     if (!apiKey.trim()) {
-      setErrorMsg("API key is required before starting a voice session.");
+      setErrorMsg("Please sign in first to obtain an API key.");
       return;
     }
     if (!selectedAgentId) {
@@ -220,286 +260,387 @@ export function App() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2 rounded-full border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs">
-            <span
-              className={`h-2 w-2 rounded-full ${
-                connState === "connected"
-                  ? "animate-pulse bg-emerald-400"
-                  : connState === "connecting"
-                    ? "animate-ping bg-amber-400"
-                    : connState === "error"
-                      ? "bg-rose-500"
-                      : "bg-slate-500"
-              }`}
-            />
-            <span className="capitalize">{connState}</span>
-            {conversationId && <span className="text-slate-500">#{conversationId.slice(0, 8)}</span>}
+          <div className="flex items-center gap-3">
+            <div className="flex items-center gap-2 rounded-full border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs">
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  connState === "connected"
+                    ? "animate-pulse bg-emerald-400"
+                    : connState === "connecting"
+                      ? "animate-ping bg-amber-400"
+                      : connState === "error"
+                        ? "bg-rose-500"
+                        : "bg-slate-500"
+                }`}
+              />
+              <span className="capitalize">{connState}</span>
+              {conversationId && (
+                <span className="text-slate-500">#{conversationId.slice(0, 8)}</span>
+              )}
+            </div>
+            {apiKey && (
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="inline-flex items-center gap-1.5 rounded-full border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-800"
+              >
+                <LogOut className="h-3.5 w-3.5" /> Sign Out
+              </button>
+            )}
           </div>
         </div>
       </header>
 
-      <main className="mx-auto grid max-w-6xl gap-6 px-4 py-6 lg:grid-cols-12">
-        {/* Left Controls */}
-        <section
-          aria-label="Session configuration"
-          className="space-y-4 rounded-2xl border border-slate-800 bg-slate-900/60 p-5 lg:col-span-4"
-        >
-          <div className="space-y-2">
-            <label htmlFor="api-key-input" className="flex items-center gap-2 text-xs font-medium text-slate-300">
-              <KeyRound className="h-3.5 w-3.5 text-sky-400" />
-              Mithra API Key (X-API-Key)
-            </label>
-            <div className="flex gap-2">
+      {!apiKey ? (
+        <main className="mx-auto flex max-w-md flex-col justify-center px-4 py-16">
+          <form
+            onSubmit={(e) => void handleLogin(e)}
+            className="space-y-4 rounded-2xl border border-slate-800 bg-slate-900/70 p-6 shadow-xl"
+          >
+            <div className="flex items-center gap-2 text-base font-semibold text-white">
+              <LogIn className="h-5 w-5 text-sky-400" />
+              Sign In to Mithra Voice AI
+            </div>
+            <p className="text-xs text-slate-400">
+              Authenticate with your credentials to receive your scoped API key.
+            </p>
+
+            {errorMsg && (
+              <div
+                role="alert"
+                className="flex items-center gap-2 rounded-xl border border-rose-500/40 bg-rose-950/40 px-3 py-2.5 text-xs text-rose-200"
+              >
+                <ShieldAlert className="h-4 w-4 shrink-0 text-rose-400" />
+                <span>{errorMsg}</span>
+              </div>
+            )}
+
+            <div className="space-y-1.5">
+              <label htmlFor="login-email" className="text-xs font-medium text-slate-300">
+                Email
+              </label>
               <input
-                id="api-key-input"
-                type="password"
-                value={apiKey}
-                onChange={(e) => setApiKey(e.target.value)}
-                placeholder="mth_live_..."
+                id="login-email"
+                type="email"
+                required
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="admin@uniqmindtech.com"
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-sky-500 focus:outline-none"
               />
-              <button
-                type="button"
-                onClick={() => void loadWorkspace(apiKey)}
-                className="rounded-lg bg-sky-600 px-3 py-2 text-xs font-medium text-white transition hover:bg-sky-500"
-              >
-                Connect
-              </button>
-            </div>
-          </div>
-
-          <div className="space-y-2">
-            <label htmlFor="agent-select" className="flex items-center gap-2 text-xs font-medium text-slate-300">
-              <Sparkles className="h-3.5 w-3.5 text-sky-400" />
-              Voice Agent
-            </label>
-            <select
-              id="agent-select"
-              value={selectedAgentId}
-              onChange={(e) => setSelectedAgentId(e.target.value)}
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
-            >
-              {agents.length === 0 ? (
-                <option value="">Validate API key to load agents</option>
-              ) : (
-                agents.map((a) => (
-                  <option key={a.id} value={a.id}>
-                    {a.name} ({a.stt_provider} / {a.llm_provider} / {a.tts_provider})
-                  </option>
-                ))
-              )}
-            </select>
-          </div>
-
-          <div className="grid grid-cols-2 gap-3">
-            <div className="space-y-1.5">
-              <label htmlFor="lang-select" className="flex items-center gap-1.5 text-xs text-slate-300">
-                <Languages className="h-3.5 w-3.5 text-sky-400" />
-                Language
-              </label>
-              <select
-                id="lang-select"
-                value={language}
-                onChange={(e) => setLanguage(e.target.value)}
-                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-sm text-white"
-              >
-                {(capabilities?.supported_languages ?? ["en"]).map((lang) => (
-                  <option key={lang} value={lang}>
-                    {lang.toUpperCase()}
-                  </option>
-                ))}
-              </select>
             </div>
 
             <div className="space-y-1.5">
-              <label htmlFor="transport-select" className="flex items-center gap-1.5 text-xs text-slate-300">
-                <Radio className="h-3.5 w-3.5 text-sky-400" />
-                Transport
+              <label htmlFor="login-password" className="text-xs font-medium text-slate-300">
+                Password
               </label>
-              <select
-                id="transport-select"
-                value={transport}
-                onChange={(e) => setTransport(e.target.value as "websocket" | "webrtc")}
-                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-sm text-white"
-              >
-                <option value="websocket">WebSocket</option>
-                <option value="webrtc">WebRTC</option>
-              </select>
-            </div>
-          </div>
-
-          <div className="space-y-1.5">
-            <label htmlFor="voice-select" className="flex items-center gap-1.5 text-xs text-slate-300">
-              <Volume2 className="h-3.5 w-3.5 text-sky-400" />
-              Voice / Synthesis Profile
-            </label>
-            <select
-              id="voice-select"
-              value={voiceModel}
-              onChange={(e) => setVoiceModel(e.target.value)}
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-sm text-white"
-            >
-              <option value="default">Default (Piper / Configured)</option>
-              <option value="mithra-omni-en">Omni Voice — English</option>
-              <option value="mithra-omni-multi">Omni Voice — Multilingual</option>
-            </select>
-          </div>
-
-          {capabilities && (
-            <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3 text-xs text-slate-400">
-              <div className="font-medium text-slate-300">Active Pipeline</div>
-              <div className="mt-1 flex flex-wrap gap-2">
-                <span className="rounded bg-slate-800 px-2 py-0.5">STT: {capabilities.stt_provider}</span>
-                <span className="rounded bg-slate-800 px-2 py-0.5">LLM: {capabilities.llm_provider}</span>
-                <span className="rounded bg-slate-800 px-2 py-0.5">TTS: {capabilities.tts_provider}</span>
-              </div>
-            </div>
-          )}
-
-          {/* Latency */}
-          <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3">
-            <div className="mb-2 flex items-center gap-1.5 text-xs font-medium text-slate-300">
-              <Activity className="h-3.5 w-3.5 text-emerald-400" />
-              Measured Latency
-            </div>
-            <div className="grid grid-cols-2 gap-2 text-xs text-slate-400">
-              <div>STT: {latency.stt_ms !== null ? `${latency.stt_ms} ms` : "—"}</div>
-              <div>LLM TTFT: {latency.llm_ttft_ms !== null ? `${latency.llm_ttft_ms} ms` : "—"}</div>
-              <div>TTS TTFB: {latency.tts_ttfb_ms !== null ? `${latency.tts_ttfb_ms} ms` : "—"}</div>
-              <div>Total: {latency.total_ms !== null ? `${latency.total_ms} ms` : "—"}</div>
-            </div>
-          </div>
-        </section>
-
-        {/* Right Voice Stage & Transcript */}
-        <section
-          aria-label="Voice assistant stage"
-          className="flex flex-col justify-between rounded-2xl border border-slate-800 bg-slate-900/60 p-6 lg:col-span-8"
-        >
-          {errorMsg && (
-            <div
-              role="alert"
-              className="mb-4 flex items-center gap-2 rounded-xl border border-rose-500/40 bg-rose-950/40 px-4 py-3 text-sm text-rose-200"
-            >
-              <ShieldAlert className="h-4 w-4 shrink-0 text-rose-400" />
-              <span>{errorMsg}</span>
-            </div>
-          )}
-
-          {/* Animated Voice Orb & Call Controls */}
-          <div className="flex flex-col items-center justify-center py-6">
-            <div
-              className={`relative flex h-32 w-32 items-center justify-center rounded-full border-2 transition-all duration-500 ${
-                connState === "connected"
-                  ? "border-sky-400 bg-sky-500/10 shadow-[0_0_50px_rgba(56,189,248,0.25)]"
-                  : "border-slate-700 bg-slate-800/40"
-              }`}
-            >
-              {connState === "connected" ? (
-                <div className="flex h-10 items-center gap-1.5">
-                  {[0, 1, 2, 3, 4].map((i) => (
-                    <span
-                      key={i}
-                      style={{ animationDelay: `${i * 0.14}s` }}
-                      className="voice-bar h-8 w-1.5 rounded-full bg-sky-400"
-                    />
-                  ))}
-                </div>
-              ) : (
-                <Mic className="h-10 w-10 text-slate-400" />
-              )}
+              <input
+                id="login-password"
+                type="password"
+                required
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="••••••••"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder-slate-500 focus:border-sky-500 focus:outline-none"
+              />
             </div>
 
-            <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
-              {connState !== "connected" ? (
-                <button
-                  type="button"
-                  onClick={() => void startCall()}
-                  className="inline-flex items-center gap-2 rounded-full bg-emerald-600 px-6 py-2.5 text-sm font-semibold text-white transition hover:bg-emerald-500"
-                >
-                  <Phone className="h-4 w-4" />
-                  Start Voice Session
-                </button>
-              ) : (
-                <>
-                  <button
-                    type="button"
-                    onClick={toggleMute}
-                    className="inline-flex items-center gap-2 rounded-full border border-slate-700 bg-slate-800 px-4 py-2 text-sm text-white hover:bg-slate-700"
-                  >
-                    {muted ? <MicOff className="h-4 w-4 text-amber-400" /> : <Mic className="h-4 w-4" />}
-                    {muted ? "Unmute" : "Mute"}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={sendInterrupt}
-                    className="rounded-full border border-amber-500/40 bg-amber-500/10 px-4 py-2 text-sm text-amber-200 hover:bg-amber-500/20"
-                  >
-                    Interrupt (Barge-In)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={stopCall}
-                    className="inline-flex items-center gap-2 rounded-full bg-rose-600 px-5 py-2 text-sm font-semibold text-white hover:bg-rose-500"
-                  >
-                    <PhoneOff className="h-4 w-4" />
-                    End Call
-                  </button>
-                </>
-              )}
-            </div>
-          </div>
-
-          {/* Live Transcript */}
-          <div className="mt-4 flex-1 space-y-3 overflow-y-auto rounded-xl border border-slate-800 bg-slate-950/70 p-4 min-h-[220px] max-h-[320px]">
-            {transcript.length === 0 ? (
-              <p className="text-center text-sm text-slate-500">
-                Live transcription and AI responses will appear here once connected.
-              </p>
-            ) : (
-              transcript.map((item) => (
-                <div
-                  key={item.id}
-                  className={`flex flex-col ${
-                    item.role === "user" ? "items-end" : "items-start"
-                  }`}
-                >
-                  <div
-                    className={`max-w-[80%] rounded-xl px-3.5 py-2 text-sm ${
-                      item.role === "user"
-                        ? "bg-sky-600 text-white"
-                        : "bg-slate-800 text-slate-100"
-                    }`}
-                  >
-                    {item.text}
-                  </div>
-                  <span className="mt-1 text-[10px] text-slate-500">
-                    {item.role} · {item.timestamp}
-                  </span>
-                </div>
-              ))
-            )}
-          </div>
-
-          <form onSubmit={sendTurnText} className="mt-3 flex gap-2">
-            <input
-              type="text"
-              value={textInput}
-              onChange={(e) => setTextInput(e.target.value)}
-              placeholder="Send a text turn during active session..."
-              disabled={connState !== "connected"}
-              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2 text-sm text-white placeholder-slate-500 disabled:opacity-50"
-            />
             <button
               type="submit"
-              disabled={connState !== "connected"}
-              className="rounded-xl bg-sky-600 px-4 py-2 text-sm font-medium text-white hover:bg-sky-500 disabled:opacity-50"
+              disabled={loggingIn}
+              className="w-full rounded-lg bg-sky-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-sky-500 disabled:opacity-50"
             >
-              Send
+              {loggingIn ? "Verifying..." : "Sign In"}
             </button>
           </form>
-        </section>
-      </main>
+        </main>
+      ) : (
+        <main className="mx-auto grid max-w-6xl gap-6 px-4 py-6 lg:grid-cols-12">
+          {/* Left Controls & Decoded API Key Details */}
+          <section
+            aria-label="Session configuration"
+            className="space-y-4 rounded-2xl border border-slate-800 bg-slate-900/60 p-5 lg:col-span-4"
+          >
+            {decodedKey && (
+              <div className="space-y-2 rounded-xl border border-sky-500/30 bg-sky-950/20 p-3.5 text-xs">
+                <div className="flex items-center gap-1.5 font-semibold text-sky-300">
+                  <KeyRound className="h-3.5 w-3.5" /> Decoded API Key Identity
+                </div>
+                <div className="flex items-center gap-1.5 text-slate-200">
+                  <UserCheck className="h-3.5 w-3.5 text-emerald-400" />
+                  <span>
+                    {decodedKey.full_name} ({decodedKey.email})
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5 text-slate-300">
+                  <Building2 className="h-3.5 w-3.5 text-slate-400" />
+                  <span>
+                    {decodedKey.organization_name} · Role: {decodedKey.role}
+                  </span>
+                </div>
+                <div className="text-slate-400">
+                  Plan: <strong className="text-slate-200">{decodedKey.plan_code}</strong> · Scopes:{" "}
+                  {decodedKey.scopes?.length ?? 0} features
+                </div>
+              </div>
+            )}
+
+            <div className="space-y-2">
+              <label
+                htmlFor="agent-select"
+                className="flex items-center gap-2 text-xs font-medium text-slate-300"
+              >
+                <Sparkles className="h-3.5 w-3.5 text-sky-400" />
+                Voice Agent
+              </label>
+              <select
+                id="agent-select"
+                value={selectedAgentId}
+                onChange={(e) => setSelectedAgentId(e.target.value)}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+              >
+                {agents.length === 0 ? (
+                  <option value="">No agents available</option>
+                ) : (
+                  agents.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.name} ({a.stt_provider} / {a.llm_provider} / {a.tts_provider})
+                    </option>
+                  ))
+                )}
+              </select>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="lang-select"
+                  className="flex items-center gap-1.5 text-xs text-slate-300"
+                >
+                  <Languages className="h-3.5 w-3.5 text-sky-400" />
+                  Language
+                </label>
+                <select
+                  id="lang-select"
+                  value={language}
+                  onChange={(e) => setLanguage(e.target.value)}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-sm text-white"
+                >
+                  {(capabilities?.supported_languages ?? ["en"]).map((lang) => (
+                    <option key={lang} value={lang}>
+                      {lang.toUpperCase()}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="transport-select"
+                  className="flex items-center gap-1.5 text-xs text-slate-300"
+                >
+                  <Radio className="h-3.5 w-3.5 text-sky-400" />
+                  Transport
+                </label>
+                <select
+                  id="transport-select"
+                  value={transport}
+                  onChange={(e) => setTransport(e.target.value as "websocket" | "webrtc")}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-sm text-white"
+                >
+                  <option value="websocket">WebSocket</option>
+                  <option value="webrtc">WebRTC</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <label
+                htmlFor="voice-select"
+                className="flex items-center gap-1.5 text-xs text-slate-300"
+              >
+                <Volume2 className="h-3.5 w-3.5 text-sky-400" />
+                Voice / Synthesis Profile
+              </label>
+              <select
+                id="voice-select"
+                value={voiceModel}
+                onChange={(e) => setVoiceModel(e.target.value)}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-sm text-white"
+              >
+                <option value="default">Default (Piper / Configured)</option>
+                <option value="mithra-omni-en">Omni Voice — English</option>
+                <option value="mithra-omni-multi">Omni Voice — Multilingual</option>
+              </select>
+            </div>
+
+            {capabilities && (
+              <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3 text-xs text-slate-400">
+                <div className="font-medium text-slate-300">Active Pipeline</div>
+                <div className="mt-1 flex flex-wrap gap-2">
+                  <span className="rounded bg-slate-800 px-2 py-0.5">
+                    STT: {capabilities.stt_provider}
+                  </span>
+                  <span className="rounded bg-slate-800 px-2 py-0.5">
+                    LLM: {capabilities.llm_provider}
+                  </span>
+                  <span className="rounded bg-slate-800 px-2 py-0.5">
+                    TTS: {capabilities.tts_provider}
+                  </span>
+                </div>
+              </div>
+            )}
+
+            <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3">
+              <div className="mb-2 flex items-center gap-1.5 text-xs font-medium text-slate-300">
+                <Activity className="h-3.5 w-3.5 text-emerald-400" />
+                Measured Latency
+              </div>
+              <div className="grid grid-cols-2 gap-2 text-xs text-slate-400">
+                <div>STT: {latency.stt_ms !== null ? `${latency.stt_ms} ms` : "—"}</div>
+                <div>
+                  LLM TTFT: {latency.llm_ttft_ms !== null ? `${latency.llm_ttft_ms} ms` : "—"}
+                </div>
+                <div>
+                  TTS TTFB: {latency.tts_ttfb_ms !== null ? `${latency.tts_ttfb_ms} ms` : "—"}
+                </div>
+                <div>Total: {latency.total_ms !== null ? `${latency.total_ms} ms` : "—"}</div>
+              </div>
+            </div>
+          </section>
+
+          {/* Right Voice Stage & Transcript */}
+          <section
+            aria-label="Voice assistant stage"
+            className="flex flex-col justify-between rounded-2xl border border-slate-800 bg-slate-900/60 p-6 lg:col-span-8"
+          >
+            {errorMsg && (
+              <div
+                role="alert"
+                className="mb-4 flex items-center gap-2 rounded-xl border border-rose-500/40 bg-rose-950/40 px-4 py-3 text-sm text-rose-200"
+              >
+                <ShieldAlert className="h-4 w-4 shrink-0 text-rose-400" />
+                <span>{errorMsg}</span>
+              </div>
+            )}
+
+            <div className="flex flex-col items-center justify-center py-6">
+              <div
+                className={`relative flex h-32 w-32 items-center justify-center rounded-full border-2 transition-all duration-500 ${
+                  connState === "connected"
+                    ? "border-sky-400 bg-sky-500/10 shadow-[0_0_50px_rgba(56,189,248,0.25)]"
+                    : "border-slate-700 bg-slate-800/40"
+                }`}
+              >
+                {connState === "connected" ? (
+                  <div className="flex h-10 items-center gap-1.5">
+                    {[0, 1, 2, 3, 4].map((i) => (
+                      <span
+                        key={i}
+                        style={{ animationDelay: `${i * 0.14}s` }}
+                        className="voice-bar h-8 w-1.5 rounded-full bg-sky-400"
+                      />
+                    ))}
+                  </div>
+                ) : (
+                  <Mic className="h-10 w-10 text-slate-400" />
+                )}
+              </div>
+
+              <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+                {connState !== "connected" ? (
+                  <button
+                    type="button"
+                    onClick={() => void startCall()}
+                    className="inline-flex items-center gap-2 rounded-full bg-emerald-600 px-6 py-2.5 text-sm font-semibold text-white transition hover:bg-emerald-500"
+                  >
+                    <Phone className="h-4 w-4" />
+                    Start Voice Session
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={toggleMute}
+                      className="inline-flex items-center gap-2 rounded-full border border-slate-700 bg-slate-800 px-4 py-2 text-sm text-white hover:bg-slate-700"
+                    >
+                      {muted ? (
+                        <MicOff className="h-4 w-4 text-amber-400" />
+                      ) : (
+                        <Mic className="h-4 w-4" />
+                      )}
+                      {muted ? "Unmute" : "Mute"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={sendInterrupt}
+                      className="rounded-full border border-amber-500/40 bg-amber-500/10 px-4 py-2 text-sm text-amber-200 hover:bg-amber-500/20"
+                    >
+                      Interrupt (Barge-In)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={stopCall}
+                      className="inline-flex items-center gap-2 rounded-full bg-rose-600 px-5 py-2 text-sm font-semibold text-white hover:bg-rose-500"
+                    >
+                      <PhoneOff className="h-4 w-4" />
+                      End Call
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+
+            <div className="mt-4 min-h-[220px] max-h-[320px] flex-1 space-y-3 overflow-y-auto rounded-xl border border-slate-800 bg-slate-950/70 p-4">
+              {transcript.length === 0 ? (
+                <p className="text-center text-sm text-slate-500">
+                  Live transcription and AI responses will appear here once connected.
+                </p>
+              ) : (
+                transcript.map((item) => (
+                  <div
+                    key={item.id}
+                    className={`flex flex-col ${
+                      item.role === "user" ? "items-end" : "items-start"
+                    }`}
+                  >
+                    <div
+                      className={`max-w-[80%] rounded-xl px-3.5 py-2 text-sm ${
+                        item.role === "user"
+                          ? "bg-sky-600 text-white"
+                          : "bg-slate-800 text-slate-100"
+                      }`}
+                    >
+                      {item.text}
+                    </div>
+                    <span className="mt-1 text-[10px] text-slate-500">
+                      {item.role} · {item.timestamp}
+                    </span>
+                  </div>
+                ))
+              )}
+            </div>
+
+            <form onSubmit={sendTurnText} className="mt-3 flex gap-2">
+              <input
+                type="text"
+                value={textInput}
+                onChange={(e) => setTextInput(e.target.value)}
+                placeholder="Send a text turn during active session..."
+                disabled={connState !== "connected"}
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2 text-sm text-white placeholder-slate-500 disabled:opacity-50"
+              />
+              <button
+                type="submit"
+                disabled={connState !== "connected"}
+                className="rounded-xl bg-sky-600 px-4 py-2 text-sm font-medium text-white hover:bg-sky-500 disabled:opacity-50"
+              >
+                Send
+              </button>
+            </form>
+          </section>
+        </main>
+      )}
     </div>
   );
 }

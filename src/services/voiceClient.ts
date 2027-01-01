@@ -1,5 +1,20 @@
 import { apiConfig } from "@/config/api.config";
 
+export const VOICE_API_KEY_STORAGE = "mithra_voice_api_key";
+
+export interface DecodedApiKeyDetails {
+  user_id?: string;
+  email?: string;
+  full_name?: string;
+  role?: string;
+  organization_id?: string;
+  organization_name?: string;
+  plan_code?: string;
+  scopes?: string[];
+  issued_at?: string;
+  expires_at?: string;
+}
+
 export interface AgentSummary {
   id: string;
   name: string;
@@ -29,6 +44,55 @@ export interface TranscriptEntry {
   role: "user" | "assistant" | "system";
   text: string;
   timestamp: string;
+}
+
+export function getStoredApiKey(): string {
+  return localStorage.getItem(VOICE_API_KEY_STORAGE) || "";
+}
+
+export function storeApiKey(apiKey: string): void {
+  localStorage.setItem(VOICE_API_KEY_STORAGE, apiKey);
+}
+
+export function clearStoredApiKey(): void {
+  localStorage.removeItem(VOICE_API_KEY_STORAGE);
+}
+
+export function decodeApiKeyDetails(apiKey: string): DecodedApiKeyDetails | null {
+  const parts = apiKey.split(".");
+  if (parts.length < 2 || !parts[1]) return null;
+  try {
+    const base64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), "=");
+    const json = atob(padded);
+    return JSON.parse(json) as DecodedApiKeyDetails;
+  } catch {
+    return null;
+  }
+}
+
+export async function loginWithCredentials(
+  email: string,
+  password: string
+): Promise<{ api_key: string; expires_at: string }> {
+  const res = await fetch(`${apiConfig.apiBaseUrl}/auth/voice-login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, password }),
+  });
+  if (!res.ok) {
+    let message = `Login failed (${res.status})`;
+    try {
+      const body = (await res.json()) as { error?: { message?: string }; detail?: string };
+      message = body.error?.message || body.detail || message;
+    } catch {
+      // ignore
+    }
+    throw new Error(message);
+  }
+  const data = (await res.json()) as { api_key: string; expires_at: string };
+  storeApiKey(data.api_key);
+  return data;
 }
 
 async function apiFetch<T>(path: string, apiKey: string, init?: RequestInit): Promise<T> {
