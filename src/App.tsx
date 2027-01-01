@@ -70,6 +70,22 @@ export function App() {
 
   const wsRef = useRef<WebSocket | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const [recording, setRecording] = useState<boolean>(false);
+
+  const playAudioBase64 = useCallback((base64Data: string, format = "wav") => {
+    if (!base64Data) return;
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current = null;
+    }
+    const audio = new Audio(`data:audio/${format};base64,${base64Data}`);
+    audioRef.current = audio;
+    void audio.play().catch(() => {
+      setErrorMsg("Browser blocked autoplay. Click anywhere or press Play to hear audio.");
+    });
+  }, []);
 
   const decodedKey = useMemo(() => (apiKey ? decodeApiKeyDetails(apiKey) : null), [apiKey]);
 
@@ -127,6 +143,15 @@ export function App() {
   };
 
   const stopCall = useCallback(() => {
+    if (recorderRef.current && recorderRef.current.state !== "inactive") {
+      recorderRef.current.stop();
+      recorderRef.current = null;
+    }
+    setRecording(false);
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current = null;
+    }
     if (wsRef.current) {
       wsRef.current.close();
       wsRef.current = null;
@@ -193,8 +218,11 @@ export function App() {
             text?: string;
             message?: string;
             welcome_message?: string;
+            format?: string;
+            data_base64?: string;
             role?: "user" | "assistant" | "system";
             metrics?: LatencyMetrics;
+            latency?: LatencyMetrics;
             reason?: string;
           };
           if (msg.type === "connected" && msg.welcome_message) {
@@ -207,7 +235,9 @@ export function App() {
                 timestamp: new Date().toLocaleTimeString(),
               },
             ]);
-          } else if (msg.type === "assistant_done" && msg.text) {
+          } else if (msg.type === "audio" && msg.data_base64) {
+            playAudioBase64(msg.data_base64, msg.format || "wav");
+          } else if ((msg.type === "turn_complete" || msg.type === "assistant_done") && msg.text) {
             setTranscript((prev) => [
               ...prev,
               {
@@ -227,10 +257,12 @@ export function App() {
                 timestamp: new Date().toLocaleTimeString(),
               },
             ]);
-          } else if (msg.type === "error" && msg.message) {
+          } else if ((msg.type === "error" || msg.type === "warning") && msg.message) {
             setErrorMsg(msg.message);
           }
-          if (msg.metrics) {
+          if (msg.latency) {
+            setLatency(msg.latency);
+          } else if (msg.metrics) {
             setLatency(msg.metrics);
           }
           if (msg.type === "session.terminated") {
@@ -265,7 +297,38 @@ export function App() {
   };
 
   const sendInterrupt = () => {
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current = null;
+    }
     wsRef.current?.send(JSON.stringify({ type: "barge_in" }));
+  };
+
+  const toggleRecording = () => {
+    if (recording && recorderRef.current) {
+      recorderRef.current.stop();
+      setRecording(false);
+      return;
+    }
+    if (!mediaStreamRef.current || !wsRef.current || connState !== "connected") return;
+    const chunks: BlobPart[] = [];
+    const rec = new MediaRecorder(mediaStreamRef.current);
+    rec.ondataavailable = (ev) => {
+      if (ev.data.size > 0) chunks.push(ev.data);
+    };
+    rec.onstop = async () => {
+      const blob = new Blob(chunks, { type: "audio/webm" });
+      const buf = await blob.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      let bin = "";
+      bytes.forEach((b) => {
+        bin += String.fromCharCode(b);
+      });
+      wsRef.current?.send(JSON.stringify({ type: "user_audio", data_base64: btoa(bin) }));
+    };
+    recorderRef.current = rec;
+    rec.start();
+    setRecording(true);
   };
 
   const sendTurnText = (e: React.FormEvent) => {
@@ -606,6 +669,17 @@ export function App() {
                         <Mic className="h-4 w-4" />
                       )}
                       {muted ? "Unmute" : "Mute"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={toggleRecording}
+                      className={`rounded-full px-4 py-2 text-sm font-medium ${
+                        recording
+                          ? "animate-pulse bg-amber-500 text-slate-950"
+                          : "border border-sky-500/40 bg-sky-500/10 text-sky-200 hover:bg-sky-500/20"
+                      }`}
+                    >
+                      {recording ? "Stop & Send Voice" : "Speak"}
                     </button>
                     <button
                       type="button"
