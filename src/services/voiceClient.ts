@@ -19,6 +19,7 @@ export interface AgentSummary {
   id: string;
   name: string;
   language: string;
+  is_active?: boolean;
   stt_provider: string;
   llm_provider: string;
   tts_provider: string;

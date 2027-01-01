@@ -82,12 +82,13 @@ export function App() {
           fetchAgents(keyToUse.trim()),
           fetchCapabilities(keyToUse.trim()).catch(() => null),
         ]);
-        setAgents(agentList);
-        if (agentList.length > 0 && !agentList.some((a) => a.id === selectedAgentId)) {
-          setSelectedAgentId(agentList[0].id);
-          setLanguage(agentList[0].language?.split("-")[0] || "en");
-          setVoiceModel(agentList[0].voice_id || "default");
-        } else if (agentList.length === 0) {
+        const activeAgents = agentList.filter((a) => a.is_active !== false);
+        setAgents(activeAgents);
+        if (activeAgents.length > 0 && !activeAgents.some((a) => a.id === selectedAgentId)) {
+          setSelectedAgentId(activeAgents[0].id);
+          setLanguage(activeAgents[0].language?.split("-")[0] || "en");
+          setVoiceModel(activeAgents[0].voice_id || "default");
+        } else if (activeAgents.length === 0) {
           setSelectedAgentId("");
         }
         if (caps) {
