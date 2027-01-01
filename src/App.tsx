@@ -18,6 +18,11 @@ import {
 } from "lucide-react";
 import { brandConfig } from "@/config/brand.config";
 import {
+  base64ToArrayBuffer,
+  startRealtimeVad,
+  type VadController,
+} from "@/utils/audio";
+import {
   AgentSummary,
   buildVoiceWebSocketUrl,
   CapabilitiesResponse,
@@ -70,22 +75,54 @@ export function App() {
 
   const wsRef = useRef<WebSocket | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
-  const audioRef = useRef<HTMLAudioElement | null>(null);
-  const recorderRef = useRef<MediaRecorder | null>(null);
-  const [recording, setRecording] = useState<boolean>(false);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const activeSourceRef = useRef<AudioBufferSourceNode | null>(null);
+  const vadRef = useRef<VadController | null>(null);
+  const [speakingNow, setSpeakingNow] = useState<boolean>(false);
 
-  const playAudioBase64 = useCallback((base64Data: string, format = "wav") => {
-    if (!base64Data) return;
-    if (audioRef.current) {
-      audioRef.current.pause();
-      audioRef.current = null;
+  const stopPlayback = useCallback(() => {
+    if (activeSourceRef.current) {
+      try {
+        activeSourceRef.current.stop();
+      } catch {
+        // ignore if already stopped
+      }
+      activeSourceRef.current = null;
     }
-    const audio = new Audio(`data:audio/${format};base64,${base64Data}`);
-    audioRef.current = audio;
-    void audio.play().catch(() => {
-      setErrorMsg("Browser blocked autoplay. Click anywhere or press Play to hear audio.");
-    });
   }, []);
+
+  const playAudioBase64 = useCallback(
+    (base64Data: string) => {
+      if (!base64Data) return;
+      const ctx =
+        audioCtxRef.current ??
+        new (window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext)();
+      audioCtxRef.current = ctx;
+      if (ctx.state === "suspended") {
+        void ctx.resume();
+      }
+      stopPlayback();
+      const buf = base64ToArrayBuffer(base64Data);
+      void ctx
+        .decodeAudioData(buf.slice(0))
+        .then((decoded) => {
+          const src = ctx.createBufferSource();
+          src.buffer = decoded;
+          src.connect(ctx.destination);
+          activeSourceRef.current = src;
+          src.onended = () => {
+            if (activeSourceRef.current === src) {
+              activeSourceRef.current = null;
+            }
+          };
+          src.start(0);
+        })
+        .catch(() => {
+          setErrorMsg("Unable to decode assistant audio.");
+        });
+    },
+    [stopPlayback]
+  );
 
   const decodedKey = useMemo(() => (apiKey ? decodeApiKeyDetails(apiKey) : null), [apiKey]);
 
@@ -143,15 +180,12 @@ export function App() {
   };
 
   const stopCall = useCallback(() => {
-    if (recorderRef.current && recorderRef.current.state !== "inactive") {
-      recorderRef.current.stop();
-      recorderRef.current = null;
+    setSpeakingNow(false);
+    if (vadRef.current) {
+      vadRef.current.stop();
+      vadRef.current = null;
     }
-    setRecording(false);
-    if (audioRef.current) {
-      audioRef.current.pause();
-      audioRef.current = null;
-    }
+    stopPlayback();
     if (wsRef.current) {
       wsRef.current.close();
       wsRef.current = null;
@@ -164,7 +198,7 @@ export function App() {
       void endVoiceSession(apiKey, conversationId).catch(() => undefined);
     }
     setConnState("disconnected");
-  }, [apiKey, conversationId]);
+  }, [apiKey, conversationId, stopPlayback]);
 
   const handleLogout = () => {
     stopCall();
@@ -188,8 +222,23 @@ export function App() {
     setErrorMsg(null);
     setConnState("connecting");
     try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const ctx = audioCtxRef.current ?? new AudioCtx();
+      audioCtxRef.current = ctx;
+      if (ctx.state === "suspended") {
+        await ctx.resume();
+      }
+
       if (navigator.mediaDevices?.getUserMedia) {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
         mediaStreamRef.current = stream;
       }
       const session = await startVoiceSession(apiKey.trim(), selectedAgentId);
@@ -209,6 +258,24 @@ export function App() {
             transport,
           })
         );
+        if (mediaStreamRef.current && audioCtxRef.current) {
+          vadRef.current?.stop();
+          vadRef.current = startRealtimeVad(mediaStreamRef.current, audioCtxRef.current, {
+            onSpeechStart: () => {
+              setSpeakingNow(true);
+              stopPlayback();
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: "barge_in" }));
+              }
+            },
+            onSpeechEnd: (wavBase64) => {
+              setSpeakingNow(false);
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: "user_audio", data_base64: wavBase64 }));
+              }
+            },
+          });
+        }
       };
 
       ws.onmessage = (event) => {
@@ -236,7 +303,7 @@ export function App() {
               },
             ]);
           } else if (msg.type === "audio" && msg.data_base64) {
-            playAudioBase64(msg.data_base64, msg.format || "wav");
+            playAudioBase64(msg.data_base64);
           } else if ((msg.type === "turn_complete" || msg.type === "assistant_done") && msg.text) {
             setTranscript((prev) => [
               ...prev,
@@ -291,44 +358,15 @@ export function App() {
   const toggleMute = () => {
     const next = !muted;
     setMuted(next);
+    vadRef.current?.setMuted(next);
     mediaStreamRef.current?.getAudioTracks().forEach((track) => {
       track.enabled = !next;
     });
   };
 
   const sendInterrupt = () => {
-    if (audioRef.current) {
-      audioRef.current.pause();
-      audioRef.current = null;
-    }
+    stopPlayback();
     wsRef.current?.send(JSON.stringify({ type: "barge_in" }));
-  };
-
-  const toggleRecording = () => {
-    if (recording && recorderRef.current) {
-      recorderRef.current.stop();
-      setRecording(false);
-      return;
-    }
-    if (!mediaStreamRef.current || !wsRef.current || connState !== "connected") return;
-    const chunks: BlobPart[] = [];
-    const rec = new MediaRecorder(mediaStreamRef.current);
-    rec.ondataavailable = (ev) => {
-      if (ev.data.size > 0) chunks.push(ev.data);
-    };
-    rec.onstop = async () => {
-      const blob = new Blob(chunks, { type: "audio/webm" });
-      const buf = await blob.arrayBuffer();
-      const bytes = new Uint8Array(buf);
-      let bin = "";
-      bytes.forEach((b) => {
-        bin += String.fromCharCode(b);
-      });
-      wsRef.current?.send(JSON.stringify({ type: "user_audio", data_base64: btoa(bin) }));
-    };
-    recorderRef.current = rec;
-    rec.start();
-    setRecording(true);
   };
 
   const sendTurnText = (e: React.FormEvent) => {
@@ -670,17 +708,20 @@ export function App() {
                       )}
                       {muted ? "Unmute" : "Mute"}
                     </button>
-                    <button
-                      type="button"
-                      onClick={toggleRecording}
-                      className={`rounded-full px-4 py-2 text-sm font-medium ${
-                        recording
-                          ? "animate-pulse bg-amber-500 text-slate-950"
-                          : "border border-sky-500/40 bg-sky-500/10 text-sky-200 hover:bg-sky-500/20"
+                    <span
+                      className={`inline-flex items-center gap-2 rounded-full px-4 py-2 text-xs font-medium ${
+                        speakingNow
+                          ? "animate-pulse bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
+                          : "border border-sky-500/30 bg-sky-500/10 text-sky-200"
                       }`}
                     >
-                      {recording ? "Stop & Send Voice" : "Speak"}
-                    </button>
+                      <Radio className="h-3.5 w-3.5" />
+                      {muted
+                        ? "Microphone Muted"
+                        : speakingNow
+                          ? "Listening to you..."
+                          : "Hands-free Mic Active"}
+                    </span>
                     <button
                       type="button"
                       onClick={sendInterrupt}
