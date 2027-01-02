@@ -363,6 +363,17 @@ export function App() {
                 });
               } else if (msg.type === "latency" && msg.latency) {
                 setLatency(msg.latency);
+              } else if (msg.type === "provider_switched") {
+                const detail = msg as { category?: string; from_provider?: string; to_provider?: string };
+                setTranscript((prev) => [
+                  ...prev,
+                  {
+                    id: `${Date.now()}-switch`,
+                    role: "system",
+                    text: `Failover (${detail.category || "provider"}): ${detail.from_provider || "?"} → ${detail.to_provider || "?"}`,
+                    timestamp: new Date().toLocaleTimeString(),
+                  },
+                ]);
               } else if ((msg.type === "error" || msg.type === "warning") && msg.message) {
                 setErrorMsg(msg.message);
               }
