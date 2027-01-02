@@ -48,14 +48,19 @@ export interface TranscriptEntry {
 }
 
 export function getStoredApiKey(): string {
-  return localStorage.getItem(VOICE_API_KEY_STORAGE) || "";
+  return (
+    sessionStorage.getItem(VOICE_API_KEY_STORAGE) ||
+    localStorage.getItem(VOICE_API_KEY_STORAGE) ||
+    ""
+  );
 }
 
 export function storeApiKey(apiKey: string): void {
-  localStorage.setItem(VOICE_API_KEY_STORAGE, apiKey);
+  sessionStorage.setItem(VOICE_API_KEY_STORAGE, apiKey);
 }
 
 export function clearStoredApiKey(): void {
+  sessionStorage.removeItem(VOICE_API_KEY_STORAGE);
   localStorage.removeItem(VOICE_API_KEY_STORAGE);
 }
 
@@ -91,9 +96,17 @@ export async function loginWithCredentials(
     }
     throw new Error(message);
   }
-  const data = (await res.json()) as { api_key: string; expires_at: string };
-  storeApiKey(data.api_key);
-  return data;
+  const data = (await res.json()) as { access_token?: string; api_key?: string; expires_at: string };
+  const token = data.access_token || data.api_key || "";
+  storeApiKey(token);
+  return { api_key: token, expires_at: data.expires_at };
+}
+
+function buildAuthHeaders(credential: string): Record<string, string> {
+  if (credential.split(".").length === 3) {
+    return { Authorization: `Bearer ${credential}` };
+  }
+  return { "X-API-Key": credential };
 }
 
 async function apiFetch<T>(path: string, apiKey: string, init?: RequestInit): Promise<T> {
@@ -101,7 +114,7 @@ async function apiFetch<T>(path: string, apiKey: string, init?: RequestInit): Pr
     ...init,
     headers: {
       "Content-Type": "application/json",
-      "X-API-Key": apiKey,
+      ...buildAuthHeaders(apiKey),
       ...(init?.headers ?? {}),
     },
   });
@@ -140,8 +153,12 @@ export async function endVoiceSession(apiKey: string, sessionId: string): Promis
   await apiFetch(`/voice/sessions/${sessionId}/end`, apiKey, { method: "POST" });
 }
 
-export function buildVoiceWebSocketUrl(conversationId: string): string {
-  return `${apiConfig.wsBaseUrl}/voice/ws/${conversationId}`;
+export function buildVoiceWebSocketUrl(conversationId: string, credential?: string): string {
+  const base = `${apiConfig.wsBaseUrl}/voice/ws/${conversationId}`;
+  if (credential && credential.split(".").length === 3) {
+    return `${base}?token=${encodeURIComponent(credential)}`;
+  }
+  return base;
 }
 
 export async function fetchIceServers(apiKey: string): Promise<RTCIceServer[]> {

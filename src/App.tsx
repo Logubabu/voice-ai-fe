@@ -415,7 +415,7 @@ export function App() {
         return;
       }
 
-      const ws = new WebSocket(buildVoiceWebSocketUrl(session.id));
+      const ws = new WebSocket(buildVoiceWebSocketUrl(session.id, apiKey.trim()));
       wsRef.current = ws;
 
       ws.onopen = () => {
